@@ -88,7 +88,7 @@ jobs:
       - name: Install host deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev dwarves cpio lz4 zip unzip ccache jq python3 rsync
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev dwarves cpio lz4 zip unzip ccache jq python3 rsync aria2
 
       - name: Fetch stock crDroid boot.img and init_boot.img
         id: stock
@@ -97,23 +97,35 @@ jobs:
           date="${{ needs.check.outputs.date }}"
           mkdir -p stock && cd stock
           # SourceForge serves each OTA's partition images as standalone files.
-          # A stalled CDN connection must never hang the job forever: enforce
-          # connect/read timeouts, low-speed abort and retry across mirrors.
+          # Downloads use aria2 multi-connection to beat the ~90KB/s single-connection throttle.
           fetch_img() {
-            local fname="$1" out="$2" mirror url ok=0
-            for mirror in master jaist nchc netcologne; do
-              url="$SF_RECOVERY_BASE/${fname}/download?use_mirror=${mirror}"
-              echo "::group::fetch $fname via $mirror"
-              # NOTE: do NOT set a browser User-Agent here. SourceForge returns
-              # HTTP 403 for spoofed browser UAs; the default curl UA gets 206.
-              if curl -fL --connect-timeout 20 --max-time 600 \
+            local fname="$1" out="$2" url ok=0
+            url="$SF_RECOVERY_BASE/${fname}/download"
+            # SourceForge throttles a single connection to ~90 KB/s (192 MiB =
+            # ~37 min). aria2 x16 gets full bandwidth. SourceForge 403s browser
+            # UAs AND aria2's own UA; only a curl UA is served 206.
+            echo "::group::fetch $fname (aria2 x16)"
+            rm -f "$out"
+            if aria2c -x 16 -s 16 -k 1M --file-allocation=none \
+                   --user-agent='curl/8.5.0' \
+                   --connect-timeout=20 --timeout=60 \
+                   --retry=3 --retry-delay=5 --max-tries=3 \
+                   --console-log-level=warn --summary-interval=10 \
+                   --dir=. --out="$out" "$url"; then
+              ok=1; echo "ok via aria2"
+            fi
+            echo "::endgroup::"
+            if [ "$ok" -eq 0 ]; then
+              # Fallback: plain curl, default UA. No low-speed abort — a slow
+              # but steady transfer completes; repeated aborts never do.
+              echo "::group::fetch $fname (curl fallback)"
+              if curl -fsSL --connect-timeout 20 --max-time 1800 \
                      --retry 2 --retry-delay 5 --retry-all-errors \
-                     --speed-limit 131072 --speed-time 45 \
                      "$url" -o "$out"; then
-                ok=1; echo "ok via $mirror"; echo "::endgroup::"; break
+                ok=1; echo "ok via curl"
               fi
-              echo "failed via $mirror"; echo "::endgroup::"; rm -f "$out"
-            done
+              echo "::endgroup::"
+            fi
             [ "$ok" -eq 1 ] || { echo "::error::cannot download $fname"; return 1; }
           }
           fetch_img "${date}-boot.img" boot.img
