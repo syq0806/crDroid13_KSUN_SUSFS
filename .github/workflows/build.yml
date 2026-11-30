@@ -97,9 +97,26 @@ jobs:
           date="${{ needs.check.outputs.date }}"
           mkdir -p stock && cd stock
           # SourceForge serves each OTA's partition images as standalone files.
-          # Direct URL redirects to a CDN mirror; -L follows it.
-          curl -fsSL "$SF_RECOVERY_BASE/${date}-boot.img/download" -o boot.img
-          curl -fsSL "$SF_RECOVERY_BASE/${date}-init_boot.img/download" -o init_boot.img
+          # A stalled CDN connection must never hang the job forever: enforce
+          # connect/read timeouts, low-speed abort and retry across mirrors.
+          fetch_img() {
+            local fname="$1" out="$2" mirror url ok=0
+            for mirror in master jaist nchc netcologne; do
+              url="$SF_RECOVERY_BASE/${fname}/download?use_mirror=${mirror}"
+              echo "::group::fetch $fname via $mirror"
+              if curl -fL --http1.1 --connect-timeout 20 --max-time 600 \
+                     -A 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36' \
+                     --retry 2 --retry-delay 5 --retry-all-errors \
+                     --speed-limit 131072 --speed-time 45 \
+                     "$url" -o "$out"; then
+                ok=1; echo "ok via $mirror"; echo "::endgroup::"; break
+              fi
+              echo "failed via $mirror"; echo "::endgroup::"; rm -f "$out"
+            done
+            [ "$ok" -eq 1 ] || { echo "::error::cannot download $fname"; return 1; }
+          }
+          fetch_img "${date}-boot.img" boot.img
+          fetch_img "${date}-init_boot.img" init_boot.img
           # Sanity: Android boot magic + plausible size (boot ~192MiB, init_boot ~8MiB)
           magic=$(head -c8 boot.img | xxd -p)
           [ "$magic" = "414e44524f494421" ] || { echo "::error::bad boot.img magic: $magic"; exit 1; }
