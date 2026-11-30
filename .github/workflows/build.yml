@@ -1,0 +1,358 @@
+name: Build crDroid 13.1 salami KSUN + SUSFS kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: crDroid kernel branch/commit
+        default: 17.0
+      ksun_ref:
+        description: KernelSU-Next ref (default = commit WildKernels fix patches target; 33388)
+        default: 4cb8ee68fb9e8efb1ca37501c08eb57ded6c3c62
+      susfs_ref:
+        description: susfs4ksu commit/branch (default = rev matching Wild v2.3.0 fix patches)
+        default: 2ad297356931ba06b4edc0860f42fdd143b02ffd
+      crdroid_date:
+        description: Override crDroid build date (YYYYMMDD), blank = latest from OTA JSON
+        default: ''
+      release:
+        description: Publish a GitHub release
+        type: boolean
+        default: true
+      lkm_tag:
+        description: KernelSU-Next release used for the LKM init_boot.img (ksud + built-in kernelsu.ko)
+        default: latest
+      force:
+        description: Rebuild even if a release for the latest crDroid build exists
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths: [".github/workflows/build.yml"]
+  schedule:
+    # every 6 hours; builds only when crDroid published a newer salami build
+    - cron: "17 */6 * * *"
+
+env:
+  KERNEL_REPO: https://github.com/crdroidandroid/android_kernel_oneplus_sm8550
+  MODULES_REPO: https://github.com/crdroidandroid/android_kernel_oneplus_sm8550-modules
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2022/clang-r450784e.tar.gz
+  CRDROID_OTA_JSON: https://raw.githubusercontent.com/crdroidandroid/android_vendor_crDroidOTA/17.0/salami.json
+  SF_RECOVERY_BASE: https://sourceforge.net/projects/crdroid/files/salami/13.x/recovery
+  # crDroid BoardConfigCommon.mk TARGET_KERNEL_CONFIG (same as LineageOS for salami)
+  DEFCONFIGS: gki_defconfig vendor/kalama_GKI.config vendor/oplus/kalama_GKI.config vendor/debugfs.config
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.c.outputs.build }}
+      date: ${{ steps.c.outputs.date }}
+    steps:
+      - id: c
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Latest crDroid salami build date, extracted from OTA JSON filename
+          date=$(curl -fsSL "$CRDROID_OTA_JSON" | jq -r '.response[0].filename' | grep -oE '[0-9]{8}' | head -n1)
+          if [ -n "${{ inputs.crdroid_date }}" ]; then
+            date="${{ inputs.crdroid_date }}"
+          fi
+          [ -n "$date" ] || { echo "::error::could not determine crDroid build date"; exit 1; }
+          echo "latest crDroid build: $date"
+          echo "date=$date" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.force }}" = true ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if gh release list -R "$GITHUB_REPOSITORY" -L 100 --json tagName -q '.[].tagName' | grep -q "^crdroid13-$date-"; then
+            echo "already released for $date"; echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install host deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev dwarves cpio lz4 zip unzip ccache jq python3 rsync
+
+      - name: Fetch stock crDroid boot.img and init_boot.img
+        id: stock
+        run: |
+          set -euo pipefail
+          date="${{ needs.check.outputs.date }}"
+          mkdir -p stock && cd stock
+          # SourceForge serves each OTA's partition images as standalone files.
+          # Direct URL redirects to a CDN mirror; -L follows it.
+          curl -fsSL "$SF_RECOVERY_BASE/${date}-boot.img/download" -o boot.img
+          curl -fsSL "$SF_RECOVERY_BASE/${date}-init_boot.img/download" -o init_boot.img
+          # Sanity: Android boot magic + plausible size (boot ~192MiB, init_boot ~8MiB)
+          magic=$(head -c8 boot.img | xxd -p)
+          [ "$magic" = "414e44524f494421" ] || { echo "::error::bad boot.img magic: $magic"; exit 1; }
+          magic=$(head -c8 init_boot.img | xxd -p)
+          [ "$magic" = "414e44524f494421" ] || { echo "::error::bad init_boot.img magic: $magic"; exit 1; }
+          bsize=$(stat -c%s boot.img); isize=$(stat -c%s init_boot.img)
+          [ "$bsize" -gt 100000000 ] || { echo "::error::boot.img too small: $bsize"; exit 1; }
+          echo "date=$date" >> "$GITHUB_OUTPUT"
+          ls -lh boot.img init_boot.img
+
+      - name: Fetch magiskboot
+        run: |
+          tag=$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest -H "Authorization: Bearer ${{ github.token }}" | jq -r .tag_name)
+          curl -fsSL "https://github.com/topjohnwu/Magisk/releases/download/$tag/Magisk-$tag.apk" -o magisk.apk
+          unzip -o -j magisk.apk lib/x86_64/libmagiskboot.so -d tools
+          mv tools/libmagiskboot.so tools/magiskboot && chmod +x tools/magiskboot
+          echo "$PWD/tools" >> "$GITHUB_PATH"
+
+      - name: Read stock kernel release
+        id: rel
+        run: |
+          mkdir -p stock/unpack && cd stock/unpack
+          magiskboot unpack ../boot.img
+          ls -la
+          # kernel may be raw Image or compressed; magiskboot decompresses on unpack
+          banner=$(strings kernel | grep -m1 -E '^Linux version [0-9]+\.[0-9]+')
+          echo "$banner"
+          rel=$(echo "$banner" | awk '{print $3}')
+          [ -n "$rel" ] && [ "$rel" != "%s" ] || { echo "::error::could not read stock kernel release"; exit 1; }
+          echo "release=$rel" >> "$GITHUB_OUTPUT"
+
+      - name: Clone kernel
+        run: |
+          git clone --depth 1 -b "${{ inputs.kernel_ref || '17.0' }}" "$KERNEL_REPO" kernel
+          # crDroid tree also symlinks kernel/oplus_cpu/thermal into ../sm8550-modules
+          git clone --depth 1 -b 17.0 "$MODULES_REPO" sm8550-modules
+          test -e kernel/kernel/oplus_cpu/thermal/Kconfig
+          cd kernel && echo "KERNEL_SHA=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+
+      - name: Fetch clang r450784e
+        run: |
+          mkdir -p clang && curl -fsSL "$CLANG_URL" | tar -xz -C clang
+          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
+          clang/bin/clang --version
+
+      - name: Fetch SUSFS and Wild kernel_patches
+        run: |
+          git clone -b gki-android13-5.15 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          git -C susfs4ksu checkout "${{ inputs.susfs_ref || '2ad297356931ba06b4edc0860f42fdd143b02ffd' }}"
+          # pinned: fix patches matching KSUN 33388 (4cb8ee68); newer commits target newer KSUN
+          git clone https://github.com/WildKernels/kernel_patches.git kernel_patches
+          git -C kernel_patches checkout 44b23a7601
+          echo "SUSFS_SHA=$(git -C susfs4ksu rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Add KernelSU Next
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          ref="${{ inputs.ksun_ref || '4cb8ee68fb9e8efb1ca37501c08eb57ded6c3c62' }}"
+          curl -fsSL https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh -o /tmp/ksun-setup.sh
+          if [ -z "$ref" ]; then bash /tmp/ksun-setup.sh; else bash /tmp/ksun-setup.sh "$ref"; fi
+          cd KernelSU-Next
+          git fetch --unshallow 2>/dev/null || true
+          count=$(git rev-list --count HEAD)
+          if [ "$count" -lt 2684 ]; then base=10200; else base=30000; fi
+          ver=$((count + base))
+          sed -i "s/DKSU_VERSION=11998/DKSU_VERSION=${ver}/" kernel/Makefile || true
+          echo "KSUVER=$ver" >> "$GITHUB_ENV"
+          echo "KSUN_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "KernelSU Next version $ver"
+
+      - name: Apply SUSFS
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          SUSFS=$GITHUB_WORKSPACE/susfs4ksu
+          KP=$GITHUB_WORKSPACE/kernel_patches
+          cp "$SUSFS/kernel_patches/fs/"* fs/
+          cp "$SUSFS/kernel_patches/include/linux/"* include/linux/
+          v=$(grep '#define SUSFS_VERSION' include/linux/susfs.h | awk -F'"' '{print $2}')
+          echo "SUSVER=$v" >> "$GITHUB_ENV"
+          echo "SUSFS $v"
+
+          pushd KernelSU-Next
+          patch -p1 --forward < "$SUSFS/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
+          fixdir="$KP/next/susfs_fix_patches/$v"
+          case "$v" in
+            v1.5.9|v1.5.10|v1.5.11|v1.5.12)
+              for f in $(find ./kernel -maxdepth 2 -name '*.rej' -printf '%f\n' | cut -d. -f1); do
+                patch -p1 --forward < "$fixdir/fix_$f.c.patch"; done
+              patch -p1 --forward < "$fixdir/fix_kernel_compat.c.patch" ;;
+            v2.*)
+              for f in $(find ./kernel -maxdepth 2 -name '*.rej' -exec basename {} .rej \;); do
+                patch -p1 --forward < "$fixdir/fix_$f.patch"; done
+              patch -p1 --forward < "$fixdir/overwrite_hook_mode.patch"
+              patch -p1 --forward < "$fixdir/ksu_toolkit.patch"
+              if [ "$v" = v2.0.0 ] || [ "$v" = v2.1.0 ]; then
+                [ "$KSUVER" -le 33095 ] && patch -p1 --forward < "$fixdir/multi_manager.patch"
+                if [ "$KSUVER" -ge 33068 ] && [ "$KSUVER" -lt 33070 ]; then
+                  patch -p1 --forward < "$fixdir/multi_sepolicy_fix.patch"; fi
+              fi ;;
+            *) echo "::error::Unsupported SUSFS version $v"; exit 1 ;;
+          esac
+          find . -name '*.rej' -delete; find . -name '*.orig' -delete
+          popd
+
+          # OPlus trees carry extra vendor-hook includes inside SUSFS hunk context.
+          sed -i '\|^#include <trace/hooks/blk.h>$|d' fs/namespace.c
+          sed -i '\|^#include <trace/hooks/mm.h>$|d' fs/proc/task_mmu.c
+          patch -p1 --forward < "$SUSFS/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch"
+          sed -i '0,\|^#include "internal.h"$|s||#include "internal.h"\n#include <trace/hooks/blk.h>|' fs/namespace.c
+          sed -i '0,\|^#include <linux/pkeys.h>$|s||#include <linux/pkeys.h>\n#include <trace/hooks/mm.h>|' fs/proc/task_mmu.c
+          if grep -q 'VMA_PAD_START(' fs/proc/task_mmu.c && ! grep -qE '#include <linux/pgsize_migration(_inline)?\.h>|define VMA_PAD_START' fs/proc/task_mmu.c; then
+            sed -i '\|#include "internal.h"|a\\n#ifndef VMA_PAD_START\n#define VMA_PAD_START(vma) ((vma)->vm_end)\n#endif' fs/proc/task_mmu.c
+          fi
+          if [ -n "$(find . -name '*.rej')" ]; then find . -name '*.rej' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \; ; exit 1; fi
+
+          if [ "$(printf '%s\n' "${v#v}" 1.5.12 | sort -V | head -n1)" = "${v#v}" ]; then
+            patch -p1 < "$KP/next/scope_min_manual_hooks_v1.4.patch"; fi
+          patch -p1 -F 3 < "$KP/gki_ptrace.patch"
+
+      - name: Kernel config fragments
+        working-directory: kernel
+        run: |
+          cat >> arch/arm64/configs/gki_defconfig <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_KPROBES_HOOK=n
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SUS_OVERLAYFS=n
+          CONFIG_KSU_SUSFS_TRY_UMOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_SUS_SU=n
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          # full LTO gets killed on hosted runners; ThinLTO links in far less RAM
+          CONFIG_LTO_CLANG_FULL=n
+          CONFIG_LTO_CLANG_THIN=y
+          # release string comes entirely from scripts/setlocalversion (stock match)
+          CONFIG_LOCALVERSION=""
+          CONFIG_LOCALVERSION_AUTO=n
+          EOF
+          rm -f android/abi_gki_protected_exports_* || true
+          # Match stock kernel release so vendor_dlkm modules (vermagic) still load
+          rel="${{ steps.rel.outputs.release }}"
+          base=$(make -s kernelversion)
+          suffix="${rel#$base}"
+          echo "stock release=$rel base=$base suffix=$suffix"
+          printf '#!/bin/sh\necho "%s"\n' "$suffix" > scripts/setlocalversion
+          chmod +x scripts/setlocalversion
+
+      - name: Build
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          M="make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang -j$(nproc)"
+          $M $DEFCONFIGS
+          grep -E '^CONFIG_(KSU|KSU_SUSFS|LTO_CLANG_THIN|LTO_CLANG_FULL)=' out/.config || true
+          grep -q '^CONFIG_LTO_CLANG_THIN=y' out/.config
+          $M Image
+          strings out/arch/arm64/boot/Image | grep -m1 -E '^Linux version [0-9]+\.[0-9]+'
+          ours=$(cat out/include/config/kernel.release)
+          echo "built=$ours stock=${{ steps.rel.outputs.release }}"
+          [ "$ours" = "${{ steps.rel.outputs.release }}" ] || { echo "::error::kernel release mismatch; vendor modules would fail to load"; exit 1; }
+
+      - name: Repack boot.img (Option A: in-kernel KSUN + SUSFS)
+        run: |
+          set -euo pipefail
+          mkdir -p out work && cd work
+          cp ../stock/boot.img .
+          magiskboot unpack boot.img
+          cp ../kernel/out/arch/arm64/boot/Image kernel
+          magiskboot repack boot.img ../out/boot.img
+          cd ..
+          ls -la out
+
+      - name: LKM init_boot.img (Option B: stock kernel + kernelsu.ko)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.lkm_tag || 'latest' }}"
+          if [ "$tag" = latest ]; then
+            tag=$(gh release view -R KernelSU-Next/KernelSU-Next --json tagName -q .tagName)
+          fi
+          mkdir -p lkm && cd lkm
+          gh release download "$tag" -R KernelSU-Next/KernelSU-Next -p 'ksud-x86_64-unknown-linux-musl' -O ksud
+          chmod +x ksud
+          ./ksud boot-patch --help >/dev/null
+          # salami is android13-5.15 KMI; ksud embeds the matching kernelsu.ko + ksuinit
+          ./ksud boot-patch -b ../stock/init_boot.img --kmi android13-5.15 --out . --out-name init_boot.img
+          test -s init_boot.img
+          cp init_boot.img ../out/init_boot.img
+          echo "LKM_TAG=$tag" >> "$GITHUB_ENV"
+          ls -la ../out
+
+      - name: AnyKernel3 zip
+        run: |
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3 ak3
+          rm -rf ak3/.git ak3/modules ak3/patch ak3/ramdisk ak3/README.md
+          sed -i \
+            -e 's/^kernel.string=.*/kernel.string=salami crDroid 13.1 KSUN + SUSFS/' \
+            -e 's/^do.devicecheck=.*/do.devicecheck=1/' \
+            -e 's/^device.name1=.*/device.name1=salami/' \
+            -e 's/^device.name2=.*/device.name2=OP591BL1/' \
+            -e 's/^device.name3=.*/device.name3=OP594DL1/' \
+            -e 's/^device.name4=.*/device.name4=/' -e 's/^device.name5=.*/device.name5=/' \
+            -e 's/^supported.versions=.*/supported.versions=/' \
+            -e 's|^BLOCK=.*|BLOCK=boot;|' -e 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=1;/' \
+            ak3/anykernel.sh
+          cp kernel/out/arch/arm64/boot/Image ak3/
+          name="AK3_salami_crDroid13_KSUN${KSUVER}_SUSFS${SUSVER}_${{ steps.stock.outputs.date }}.zip"
+          (cd ak3 && zip -r9 "../out/$name" .)
+          echo "ZIP_NAME=$name" >> "$GITHUB_ENV"
+          cat > out/info.txt <<EOF
+          device: OnePlus 11 (salami)
+          crdroid stock boot.img date: ${{ steps.stock.outputs.date }}
+          crdroid version: 13.1 (Android 17)
+          kernel release: ${{ steps.rel.outputs.release }}
+          kernel commit: $KERNEL_SHA
+          KernelSU-Next: $KSUVER ($KSUN_SHA)
+          SUSFS: $SUSVER ($SUSFS_SHA)
+          LKM manager: KernelSU-Next $LKM_TAG
+
+          Two independent options. Flash ONE of them, not both:
+          A) boot.img / AK3 zip: KernelSU Next + SUSFS built into the kernel. Keep stock init_boot.
+          B) init_boot.img: LKM mode, KernelSU Next $LKM_TAG kernelsu.ko on the stock crDroid kernel.
+             Keep stock boot.img. No SUSFS in this mode.
+
+          Match date in "crdroid stock boot.img date" with Settings -> About phone before flashing.
+          EOF
+          cat out/info.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: salami-crdroid13-ksun-susfs-${{ steps.stock.outputs.date }}
+          path: out/
+
+      - name: Release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="crdroid13-${{ steps.stock.outputs.date }}-ksun${KSUVER}-susfs${SUSVER}-${{ github.run_number }}"
+          gh release create "$tag" out/* --title "$tag" --notes-file out/info.txt
