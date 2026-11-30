@@ -276,7 +276,7 @@ jobs:
           echo "built=$ours stock=${{ steps.rel.outputs.release }}"
           [ "$ours" = "${{ steps.rel.outputs.release }}" ] || { echo "::error::kernel release mismatch; vendor modules would fail to load"; exit 1; }
 
-      - name: Repack boot.img (Option A: in-kernel KSUN + SUSFS)
+      - name: "Repack boot.img (Option A: in-kernel KSUN + SUSFS)"
         run: |
           set -euo pipefail
           mkdir -p out work && cd work
@@ -287,7 +287,7 @@ jobs:
           cd ..
           ls -la out
 
-      - name: LKM init_boot.img (Option B: stock kernel + kernelsu.ko)
+      - name: "LKM init_boot.img (Option B: stock kernel + kernelsu.ko)"
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
