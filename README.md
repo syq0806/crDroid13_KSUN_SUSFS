@@ -1,7 +1,8 @@
 # crDroid 13.1 salami KernelSU Next + SUSFS 内核
 
 给一加 11（salami）crDroid 13.1 / Android 17 编译的内核，内置 KernelSU Next + SUSFS。
-基于 [fishing-agents/LineageOS_KSUN_SUSFS](https://github.com/fishing-agents/LineageOS_KSUN_SUSFS) 改造：
+用Workbuddy基于 [fishing-agents/LineageOS_KSUN_SUSFS](https://github.com/fishing-agents/LineageOS_KSUN_SUSFS) 改造，如果
+想用请自测：
 内核源码从 LineageOS 换成 crDroid，stock boot.img / init_boot.img 从 crDroid 官方 SourceForge recovery 目录直接拉取。
 
 ## 为什么不用 LOS24 那个包
