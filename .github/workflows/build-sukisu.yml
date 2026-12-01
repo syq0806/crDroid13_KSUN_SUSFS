@@ -243,12 +243,6 @@ jobs:
             sed -i '\|#include "internal.h"|a\\n#ifndef VMA_PAD_START\n#define VMA_PAD_START(vma) ((vma)->vm_end)\n#endif' fs/proc/task_mmu.c
           fi
           if [ -n "$(find . -name '*.rej')" ]; then find . -name '*.rej' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \; ; exit 1; fi
-          # v2.4.x is required: it provides the getpriority/setpriority/ioprio
-          # UID filter hooks that SukiSU's CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
-          # switches on. Fail early if the patch did not deliver them.
-          grep -q 'susfs_is_priority_uid_filtered' kernel/sys.c || { echo "::error::priority UID filter hook missing in kernel/sys.c"; exit 1; }
-          grep -q 'susfs_is_priority_uid_filtered' block/ioprio.c || { echo "::error::priority UID filter hook missing in block/ioprio.c"; exit 1; }
-
       - name: Kernel config fragments
         working-directory: kernel
         run: |
@@ -265,8 +259,6 @@ jobs:
           CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
           CONFIG_KSU_SUSFS_SUS_MAP=y
-          # Built-in getpriority/setpriority/ioprio UID filter (Duck Detector fix).
-          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
           CONFIG_TMPFS_XATTR=y
           CONFIG_TMPFS_POSIX_ACL=y
           # full LTO gets killed on hosted runners; ThinLTO links in far less RAM
@@ -291,11 +283,10 @@ jobs:
           set -euo pipefail
           M="make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang -j$(nproc)"
           $M $DEFCONFIGS
-          grep -E '^CONFIG_(KSU|KSU_SUSFS|KSU_SUSFS_PRIORITY_UID_FILTER|LTO_CLANG_THIN|LTO_CLANG_FULL)=' out/.config || true
+          grep -E '^CONFIG_(KSU|KSU_SUSFS|LTO_CLANG_THIN|LTO_CLANG_FULL)=' out/.config || true
           grep -q '^CONFIG_LTO_CLANG_THIN=y' out/.config
           grep -q '^CONFIG_KSU=y' out/.config
           grep -q '^CONFIG_KSU_SUSFS=y' out/.config
-          grep -q '^CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y' out/.config && echo "SukiSU SUSFS priority UID filter: built-in OK"
           $M Image
           strings out/arch/arm64/boot/Image | grep -m1 -E '^Linux version [0-9]+\.[0-9]+'
           ours=$(cat out/include/config/kernel.release)
@@ -339,7 +330,6 @@ jobs:
           kernel commit: $KERNEL_SHA
           root: SukiSU Nova (${{ inputs.sukisu_ref || 'builtin-new' }}) sha=$KERNELSU_SHA
           SUSFS: $SUSVER ($SUSFS_SHA)
-          getpriority UID filter: CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y (built-in)
           manager APK: SukiSU_Nova_v3.0.0_35000-arm64-v8a-release.apk (install from SukiSU Nova releases)
 
           Flash ONE of these (in-kernel SukiSU + SUSFS):
