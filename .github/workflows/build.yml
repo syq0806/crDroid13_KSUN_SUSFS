@@ -251,11 +251,52 @@ jobs:
             patch -p1 < "$KP/next/scope_min_manual_hooks_v1.4.patch"; fi
           patch -p1 -F 3 < "$KP/gki_ptrace.patch"
 
+      - name: Add fgetpriority (built-in getpriority UID filter)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          # Pinned upstream: aerath-stuff/fgetpriority (supports in-tree built-in).
+          # Built-in avoids the vermagic/KMI mismatch that crashes when the
+          # generic LKM is force-loaded; no module is installed at runtime.
+          FGP_REF=3a08277de65daf31cac7f1ce76cf648e1e9a86cb
+          git clone https://github.com/aerath-stuff/fgetpriority.git ../fgetpriority-src
+          git -C ../fgetpriority-src checkout "$FGP_REF"
+          echo "FGP_SHA=$(git -C ../fgetpriority-src rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+          # Full clone of the unity-build source set; main.c #includes the two
+          # routine_*.c files, so a single main.o is all kbuild needs.
+          mkdir -p drivers/fgetpriority
+          cp ../fgetpriority-src/kernel/main.c \
+             ../fgetpriority-src/kernel/kernel.h \
+             ../fgetpriority-src/kernel/arch.h \
+             ../fgetpriority-src/kernel/arm64_branch_patch.h \
+             ../fgetpriority-src/kernel/routine.h \
+             ../fgetpriority-src/kernel/routine_kp.c \
+             ../fgetpriority-src/kernel/routine_raw.c \
+             ../fgetpriority-src/kernel/Kconfig \
+             ../fgetpriority-src/kernel/Makefile \
+             drivers/fgetpriority/
+
+          # Ensure kallsyms_lookup_name is declared when built in-tree.
+          grep -q 'linux/kallsyms.h' drivers/fgetpriority/kernel.h || \
+            sed -i '1i #include <linux/kallsyms.h>' drivers/fgetpriority/kernel.h
+          grep -q 'linux/kallsyms.h' drivers/fgetpriority/kernel.h || \
+            { echo "::error::failed to add kallsyms include"; exit 1; }
+
+          # Wire into the in-tree Kconfig/Makefile (guard against dup on rerun).
+          grep -q 'drivers/fgetpriority/Kconfig' drivers/Kconfig || \
+            sed -i '$i source "drivers/fgetpriority/Kconfig"' drivers/Kconfig
+          grep -q 'fgetpriority' drivers/Makefile || \
+            echo 'obj-$(CONFIG_FGETPRIORITY) += fgetpriority/' >> drivers/Makefile
+          grep -q 'source "drivers/fgetpriority/Kconfig"' drivers/Kconfig
+          grep -q 'fgetpriority' drivers/Makefile
+
       - name: Kernel config fragments
         working-directory: kernel
         run: |
           cat >> arch/arm64/configs/gki_defconfig <<'EOF'
           CONFIG_KSU=y
+          CONFIG_FGETPRIORITY=y
           CONFIG_KSU_KPROBES_HOOK=n
           CONFIG_KSU_SUSFS=y
           CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
@@ -298,8 +339,10 @@ jobs:
           set -euo pipefail
           M="make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang -j$(nproc)"
           $M $DEFCONFIGS
-          grep -E '^CONFIG_(KSU|KSU_SUSFS|LTO_CLANG_THIN|LTO_CLANG_FULL)=' out/.config || true
+          grep -E '^CONFIG_(KSU|KSU_SUSFS|FGETPRIORITY|LTO_CLANG_THIN|LTO_CLANG_FULL)=' out/.config || true
           grep -q '^CONFIG_LTO_CLANG_THIN=y' out/.config
+          grep -q '^CONFIG_FGETPRIORITY=y' out/.config
+          grep -q 'CONFIG_FGETPRIORITY=y' out/include/config/auto.conf && echo "fgetpriority: built-in OK"
           $M Image
           strings out/arch/arm64/boot/Image | grep -m1 -E '^Linux version [0-9]+\.[0-9]+'
           ours=$(cat out/include/config/kernel.release)
@@ -363,6 +406,7 @@ jobs:
           kernel commit: $KERNEL_SHA
           KernelSU-Next: $KSUVER ($KSUN_SHA)
           SUSFS: $SUSVER ($SUSFS_SHA)
+          fgetpriority: built-in ($FGP_SHA) - filters getpriority/setpriority/ioprio UID enumeration
           LKM manager: KernelSU-Next $LKM_TAG
 
           Two independent options. Flash ONE of them, not both:
