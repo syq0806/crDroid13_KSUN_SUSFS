@@ -104,18 +104,6 @@ fastboot flash boot_a 20261130-boot.img
 fastboot flash boot_b 20261130-boot.img
 fastboot flash init_boot 20261130-init_boot.img   # 只有用过 LKM 才需要
 ```
-
-## 已知限制：getpriority UID 可见性
-
-Duck Detector 的 `getpriority UID visibility` 警告是 **HMA 隐藏包的固有痕迹**，不是 root 暴露：它一半来自内核能探到那些 UID 在跑，一半来自 PackageManager 查不到对应包名。内核只能影响前者，永远改不掉后者。
-
-因此本仓库的两套默认构建都**不再注入 getpriority 干预**：
-
-- KSUN 版已移除内建的 `fgetpriority`（反枚举加扰，需 `TIF_SECCOMP` 才触发，实测空转）
-- SukiSU 版已移除 `CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y`（黑名单制，UID 会随安装/卸载漂移，维护成本高）
-
-SUSFS v2.4.0 的过滤钩子仍在源码里，需要时可通过 workflow 输入或手动加回 `CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y` 并 `ksud susfs set-priority-uid-filter` 配置，但别指望它消掉这条警告。
-
 ## 手动构建
 
 Fork 本仓库 → Actions：
