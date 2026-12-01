@@ -188,10 +188,12 @@ jobs:
           ref="${{ inputs.sukisu_ref || 'builtin-new' }}"
           # Manual integration instead of upstream setup.sh: that script clones
           # to 'SukiSU-Nova/' but then cd's into 'KernelSU/', which fails.
-          git clone --depth 1 https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+          # Clone the requested branch/ref directly: a plain --depth 1 clone
+          # only fetches the default branch, so `git checkout builtin-new`
+          # would fail with "pathspec did not match".
+          git clone --depth 1 -b "$ref" https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
           cd KernelSU
-          git fetch --unshallow 2>/dev/null || true
-          git checkout "$ref"
+          git rev-parse --verify HEAD >/dev/null
           cd ..
           # Wire the kernel/ subtree into drivers/ exactly like setup.sh does.
           ln -sf "$(realpath --relative-to=drivers KernelSU/kernel)" drivers/kernelsu
