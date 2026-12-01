@@ -177,7 +177,8 @@ jobs:
             git -C susfs4ksu fetch --unshallow 2>/dev/null || true
             git -C susfs4ksu checkout "$SREF"
           fi
-          echo "SUSFS_SHA=$(git -C susfs4ksu rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          SUSFS_SHA=$(git -C susfs4ksu rev-parse --short HEAD)
+          echo "SUSFS_SHA=$SUSFS_SHA" >> "$GITHUB_ENV"
           echo "SUSFS ref=$SREF sha=$SUSFS_SHA"
 
       - name: Add SukiSU Nova (builtin-new branch)
@@ -199,7 +200,8 @@ jobs:
             sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
           test -L drivers/kernelsu
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig
-          echo "KERNELSU_SHA=$(git -C KernelSU rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          KERNELSU_SHA=$(git -C KernelSU rev-parse --short HEAD)
+          echo "KERNELSU_SHA=$KERNELSU_SHA" >> "$GITHUB_ENV"
           echo "SukiSU Nova ref=$ref sha=$KERNELSU_SHA"
 
       - name: Apply SUSFS (susfs4ksu -> kernel source)
