@@ -220,16 +220,34 @@ jobs:
           echo "SUSVER=$v" >> "$GITHUB_ENV"
           echo "SUSFS $v"
 
-          # OPlus trees carry extra vendor-hook includes inside SUSFS hunk context.
-          sed -i '\|^#include <trace/hooks/blk.h>$|d' fs/namespace.c
-          sed -i '\|^#include <trace/hooks/mm.h>$|d' fs/proc/task_mmu.c
-          patch -p1 --forward < "$SUSFS/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch"
-          sed -i '0,\|^#include "internal.h"$|s||#include "internal.h"\n#include <trace/hooks/blk.h>|' fs/namespace.c
-          sed -i '0,\|^#include <linux/pkeys.h>$|s||#include <linux/pkeys.h>\n#include <trace/hooks/mm.h>|' fs/proc/task_mmu.c
+          # v2.3.x patches were generated against trees without the OPlus
+          # vendor-hook includes; v2.4.x carries them in hunk context. Strip
+          # and restore only for the legacy patches, otherwise hunk #1 in
+          # fs/namespace.c and fs/proc/task_mmu.c fails.
+          PATCH="$SUSFS/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch"
+          if grep -q '^ #include <trace/hooks/blk.h>$' "$PATCH"; then
+            STRIP=0
+            echo "SUSFS patch carries vendor-hook context: keeping includes"
+          else
+            STRIP=1
+            sed -i '\|^#include <trace/hooks/blk.h>$|d' fs/namespace.c
+            sed -i '\|^#include <trace/hooks/mm.h>$|d' fs/proc/task_mmu.c
+            echo "Legacy SUSFS patch: stripping vendor-hook includes"
+          fi
+          patch -p1 --forward < "$PATCH"
+          if [ "$STRIP" -eq 1 ]; then
+            sed -i '0,\|^#include "internal.h"$|s||#include "internal.h"\n#include <trace/hooks/blk.h>|' fs/namespace.c
+            sed -i '0,\|^#include <linux/pkeys.h>$|s||#include <linux/pkeys.h>\n#include <trace/hooks/mm.h>|' fs/proc/task_mmu.c
+          fi
           if grep -q 'VMA_PAD_START(' fs/proc/task_mmu.c && ! grep -qE '#include <linux/pgsize_migration(_inline)?\.h>|define VMA_PAD_START' fs/proc/task_mmu.c; then
             sed -i '\|#include "internal.h"|a\\n#ifndef VMA_PAD_START\n#define VMA_PAD_START(vma) ((vma)->vm_end)\n#endif' fs/proc/task_mmu.c
           fi
           if [ -n "$(find . -name '*.rej')" ]; then find . -name '*.rej' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \; ; exit 1; fi
+          # v2.4.x is required: it provides the getpriority/setpriority/ioprio
+          # UID filter hooks that SukiSU's CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+          # switches on. Fail early if the patch did not deliver them.
+          grep -q 'susfs_is_priority_uid_filtered' kernel/sys.c || { echo "::error::priority UID filter hook missing in kernel/sys.c"; exit 1; }
+          grep -q 'susfs_is_priority_uid_filtered' block/ioprio.c || { echo "::error::priority UID filter hook missing in block/ioprio.c"; exit 1; }
 
       - name: Kernel config fragments
         working-directory: kernel
