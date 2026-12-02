@@ -30,8 +30,8 @@ on:
     branches: [main]
     paths: [".github/workflows/build.yml"]
   schedule:
-    # every 6 hours; builds only when crDroid published a newer salami build
-    - cron: "17 */6 * * *"
+    # every Sunday 03:17 UTC (11:17 Beijing); builds only when crDroid published a newer salami build
+    - cron: "17 3 * * 0"
 
 env:
   KERNEL_REPO: https://github.com/crdroidandroid/android_kernel_oneplus_sm8550
