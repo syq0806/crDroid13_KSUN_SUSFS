@@ -1,4 +1,4 @@
-name: Build crDroid 13.1 salami KSUN + SUSFS kernel
+name: Build crDroid 13.1 salami KSUN + SUSFS + NoMount kernel
 
 on:
   workflow_dispatch:
@@ -12,6 +12,16 @@ on:
       susfs_ref:
         description: susfs4ksu commit/branch (default = rev matching Wild v2.3.0 fix patches)
         default: 2ad297356931ba06b4edc0860f42fdd143b02ffd
+      use_nomount:
+        description: Build the NoMount VFS subsystem into the kernel
+        type: boolean
+        default: true
+      nomount_ref:
+        description: NoMount kernel source commit/tag
+        default: 0824fe86a1c105cdf4a120b9263e00ef619a14a1
+      nomount_module_tag:
+        description: NoMount userspace metamodule release to bundle
+        default: v2.3.1
       crdroid_date:
         description: Override crDroid build date (YYYYMMDD), blank = latest from OTA JSON
         default: ''
@@ -28,7 +38,7 @@ on:
         default: true
   push:
     branches: [main]
-    paths: [".github/workflows/build.yml"]
+    paths: [".github/workflows/build.yml", "scripts/git_retry.sh"]
   schedule:
     # every Sunday 03:17 UTC (11:17 Beijing); builds only when crDroid published a newer salami build
     - cron: "17 3 * * 0"
@@ -77,6 +87,11 @@ jobs:
     needs: check
     if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-24.04
+    env:
+      # Manual builds may opt out; push/schedule builds keep NoMount enabled.
+      USE_NOMOUNT: ${{ github.event_name != 'workflow_dispatch' || inputs.use_nomount }}
+      NOMOUNT_REF: ${{ inputs.nomount_ref || '0824fe86a1c105cdf4a120b9263e00ef619a14a1' }}
+      NOMOUNT_MODULE_TAG: ${{ inputs.nomount_module_tag || 'v2.3.1' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -163,9 +178,11 @@ jobs:
 
       - name: Clone kernel
         run: |
-          git clone --depth 1 -b "${{ inputs.kernel_ref || '17.0' }}" "$KERNEL_REPO" kernel
+          set -euo pipefail
+          source scripts/git_retry.sh
+          clone_with_retry "$KERNEL_REPO" kernel --depth 1 -b "${{ inputs.kernel_ref || '17.0' }}"
           # crDroid tree also symlinks kernel/oplus_cpu/thermal into ../sm8550-modules
-          git clone --depth 1 -b 17.0 "$MODULES_REPO" sm8550-modules
+          clone_with_retry "$MODULES_REPO" sm8550-modules --depth 1 -b 17.0
           test -e kernel/kernel/oplus_cpu/thermal/Kconfig
           cd kernel && echo "KERNEL_SHA=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
 
@@ -177,10 +194,12 @@ jobs:
 
       - name: Fetch SUSFS and Wild kernel_patches
         run: |
-          git clone -b gki-android13-5.15 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          set -euo pipefail
+          source scripts/git_retry.sh
+          clone_with_retry https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu -b gki-android13-5.15
           git -C susfs4ksu checkout "${{ inputs.susfs_ref || '2ad297356931ba06b4edc0860f42fdd143b02ffd' }}"
           # pinned: fix patches matching KSUN 33388 (4cb8ee68); newer commits target newer KSUN
-          git clone https://github.com/WildKernels/kernel_patches.git kernel_patches
+          clone_with_retry https://github.com/WildKernels/kernel_patches.git kernel_patches
           git -C kernel_patches checkout 44b23a7601
           echo "SUSFS_SHA=$(git -C susfs4ksu rev-parse --short HEAD)" >> "$GITHUB_ENV"
 
@@ -218,22 +237,37 @@ jobs:
           fixdir="$KP/next/susfs_fix_patches/$v"
           case "$v" in
             v1.5.9|v1.5.10|v1.5.11|v1.5.12)
-              for f in $(find ./kernel -maxdepth 2 -name '*.rej' -printf '%f\n' | cut -d. -f1); do
-                patch -p1 --forward < "$fixdir/fix_$f.c.patch"; done
-              patch -p1 --forward < "$fixdir/fix_kernel_compat.c.patch" ;;
+              while IFS= read -r rej; do
+                [ -n "$rej" ] || continue
+                f=$(basename "$rej" .rej)
+                patch -p1 --forward --no-backup-if-mismatch < "$fixdir/fix_$f.c.patch"
+                rm -f "$rej"
+              done < <(find ./kernel -maxdepth 2 -name '*.rej' -print)
+              patch -p1 --forward --no-backup-if-mismatch < "$fixdir/fix_kernel_compat.c.patch" ;;
             v2.*)
-              for f in $(find ./kernel -maxdepth 2 -name '*.rej' -exec basename {} .rej \;); do
-                patch -p1 --forward < "$fixdir/fix_$f.patch"; done
-              patch -p1 --forward < "$fixdir/overwrite_hook_mode.patch"
-              patch -p1 --forward < "$fixdir/ksu_toolkit.patch"
+              while IFS= read -r rej; do
+                [ -n "$rej" ] || continue
+                f=$(basename "$rej" .rej)
+                patch -p1 --forward --no-backup-if-mismatch < "$fixdir/fix_$f.patch"
+                rm -f "$rej"
+              done < <(find ./kernel -maxdepth 2 -name '*.rej' -print)
+              patch -p1 --forward --no-backup-if-mismatch < "$fixdir/overwrite_hook_mode.patch"
+              patch -p1 --forward --no-backup-if-mismatch < "$fixdir/ksu_toolkit.patch"
               if [ "$v" = v2.0.0 ] || [ "$v" = v2.1.0 ]; then
-                [ "$KSUVER" -le 33095 ] && patch -p1 --forward < "$fixdir/multi_manager.patch"
+                [ "$KSUVER" -le 33095 ] && patch -p1 --forward --no-backup-if-mismatch < "$fixdir/multi_manager.patch"
                 if [ "$KSUVER" -ge 33068 ] && [ "$KSUVER" -lt 33070 ]; then
-                  patch -p1 --forward < "$fixdir/multi_sepolicy_fix.patch"; fi
+                  patch -p1 --forward --no-backup-if-mismatch < "$fixdir/multi_sepolicy_fix.patch"; fi
               fi ;;
             *) echo "::error::Unsupported SUSFS version $v"; exit 1 ;;
           esac
-          find . -name '*.rej' -delete; find . -name '*.orig' -delete
+          remaining_rej=$(find . -name '*.rej' -print)
+          if [ -n "$remaining_rej" ]; then
+            echo "::error::Unresolved SUSFS KernelSU patch rejects:"
+            printf '%s\n' "$remaining_rej"
+            find . -name '*.rej' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
+            exit 1
+          fi
+          find . -name '*.orig' -delete
           popd
 
           # OPlus trees carry extra vendor-hook includes inside SUSFS hunk context.
@@ -248,8 +282,27 @@ jobs:
           if [ -n "$(find . -name '*.rej')" ]; then find . -name '*.rej' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \; ; exit 1; fi
 
           if [ "$(printf '%s\n' "${v#v}" 1.5.12 | sort -V | head -n1)" = "${v#v}" ]; then
-            patch -p1 < "$KP/next/scope_min_manual_hooks_v1.4.patch"; fi
-          patch -p1 -F 3 < "$KP/gki_ptrace.patch"
+            patch -p1 --forward --no-backup-if-mismatch < "$KP/next/scope_min_manual_hooks_v1.4.patch"; fi
+          patch -p1 -F 3 --forward --no-backup-if-mismatch < "$KP/gki_ptrace.patch"
+
+      - name: Add NoMount (built-in VFS subsystem)
+        if: env.USE_NOMOUNT == 'true'
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          source ../scripts/git_retry.sh
+          clone_with_retry https://github.com/maxsteeel/nomount.git NoMount --no-checkout --filter=blob:none
+          git -C NoMount checkout --detach "$NOMOUNT_REF"
+          actual=$(git -C NoMount rev-parse HEAD)
+          expected=$(git -C NoMount rev-parse "$NOMOUNT_REF^{commit}")
+          [ "$actual" = "$expected" ] || { echo "::error::NoMount commit mismatch: $actual != $expected"; exit 1; }
+
+          bash NoMount/kernel/setup.sh "$actual"
+          [ -L fs/nomount ] || { echo "::error::NoMount integration failed: fs/nomount symlink missing"; exit 1; }
+          grep -qF 'obj-$(CONFIG_NOMOUNT) += nomount/' fs/Makefile
+          grep -qF 'source "fs/nomount/Kconfig"' fs/Kconfig
+          echo "NOMOUNT_SHA=$actual" >> "$GITHUB_ENV"
+          echo "NoMount built-in source: $actual"
 
       - name: Kernel config fragments
         working-directory: kernel
@@ -283,6 +336,12 @@ jobs:
           CONFIG_LOCALVERSION=""
           CONFIG_LOCALVERSION_AUTO=n
           EOF
+          if [ "$USE_NOMOUNT" = true ]; then
+            grep -q '^CONFIG_NOMOUNT=y' arch/arm64/configs/gki_defconfig || \
+              echo 'CONFIG_NOMOUNT=y' >> arch/arm64/configs/gki_defconfig
+          else
+            echo 'NOMOUNT_SHA=disabled' >> "$GITHUB_ENV"
+          fi
           rm -f android/abi_gki_protected_exports_* || true
           # Match stock kernel release so vendor_dlkm modules (vermagic) still load
           rel="${{ steps.rel.outputs.release }}"
@@ -298,8 +357,13 @@ jobs:
           set -euo pipefail
           M="make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang -j$(nproc)"
           $M $DEFCONFIGS
-          grep -E '^CONFIG_(KSU|KSU_SUSFS|LTO_CLANG_THIN|LTO_CLANG_FULL)=' out/.config || true
+          grep -E '^CONFIG_(KSU|KSU_SUSFS|NOMOUNT|LTO_CLANG_THIN|LTO_CLANG_FULL)=' out/.config || true
           grep -q '^CONFIG_LTO_CLANG_THIN=y' out/.config
+          if [ "$USE_NOMOUNT" = true ]; then
+            grep -q '^CONFIG_NOMOUNT=y' out/.config
+            grep -q '^CONFIG_NOMOUNT=y' out/include/config/auto.conf
+            echo 'NoMount: built-in config verified'
+          fi
           $M Image
           strings out/arch/arm64/boot/Image | grep -m1 -E '^Linux version [0-9]+\.[0-9]+'
           ours=$(cat out/include/config/kernel.release)
@@ -337,12 +401,29 @@ jobs:
           echo "LKM_TAG=$tag" >> "$GITHUB_ENV"
           ls -la ../out
 
+      - name: Fetch NoMount userspace metamodule
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$NOMOUNT_MODULE_TAG" -R maxsteeel/nomount \
+            -p 'NoMount-*-release-*.zip' -D out
+          module=$(find out -maxdepth 1 -type f -name 'NoMount-*-release-*.zip' -print -quit)
+          [ -n "$module" ] || { echo "::error::NoMount module ZIP not found"; exit 1; }
+          unzip -l "$module" | grep -qE ' module\.prop$'
+          echo "NOMOUNT_MODULE_TAG=$NOMOUNT_MODULE_TAG" >> "$GITHUB_ENV"
+          ls -lh "$module"
+
       - name: AnyKernel3 zip
         run: |
-          git clone --depth 1 https://github.com/osm0sis/AnyKernel3 ak3
+          set -euo pipefail
+          source scripts/git_retry.sh
+          clone_with_retry https://github.com/osm0sis/AnyKernel3 ak3 --depth 1
           rm -rf ak3/.git ak3/modules ak3/patch ak3/ramdisk ak3/README.md
+          kernel_string='salami crDroid 13.1 KSUN + SUSFS'
+          if [ "$USE_NOMOUNT" = true ]; then kernel_string="$kernel_string + NoMount"; fi
           sed -i \
-            -e 's/^kernel.string=.*/kernel.string=salami crDroid 13.1 KSUN + SUSFS/' \
+            -e "s/^kernel.string=.*/kernel.string=$kernel_string/" \
             -e 's/^do.devicecheck=.*/do.devicecheck=1/' \
             -e 's/^device.name1=.*/device.name1=salami/' \
             -e 's/^device.name2=.*/device.name2=OP591BL1/' \
@@ -352,7 +433,9 @@ jobs:
             -e 's|^BLOCK=.*|BLOCK=boot;|' -e 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=1;/' \
             ak3/anykernel.sh
           cp kernel/out/arch/arm64/boot/Image ak3/
-          name="AK3_salami_crDroid13_KSUN${KSUVER}_SUSFS${SUSVER}_${{ steps.stock.outputs.date }}.zip"
+          nm_suffix=''
+          if [ "$USE_NOMOUNT" = true ]; then nm_suffix='_NOMOUNT'; fi
+          name="AK3_salami_crDroid13_KSUN${KSUVER}_SUSFS${SUSVER}${nm_suffix}_${{ steps.stock.outputs.date }}.zip"
           (cd ak3 && zip -r9 "../out/$name" .)
           echo "ZIP_NAME=$name" >> "$GITHUB_ENV"
           cat > out/info.txt <<EOF
@@ -363,12 +446,17 @@ jobs:
           kernel commit: $KERNEL_SHA
           KernelSU-Next: $KSUVER ($KSUN_SHA)
           SUSFS: $SUSVER ($SUSFS_SHA)
+          NoMount kernel subsystem: $USE_NOMOUNT ($NOMOUNT_SHA)
+          NoMount userspace module: $NOMOUNT_MODULE_TAG
           LKM manager: KernelSU-Next $LKM_TAG
 
           Two independent options. Flash ONE of them, not both:
           A) boot.img / AK3 zip: KernelSU Next + SUSFS built into the kernel. Keep stock init_boot.
           B) init_boot.img: LKM mode, KernelSU Next $LKM_TAG kernelsu.ko on the stock crDroid kernel.
              Keep stock boot.img. No SUSFS in this mode.
+
+          NoMount module: flash the bundled NoMount-*.zip in KernelSU after boot.img/AK3, then reboot.
+          When built-in is enabled it uses the kernel driver; otherwise it attempts the bundled LKM.
 
           Match date in "crdroid stock boot.img date" with Settings -> About phone before flashing.
           EOF
@@ -384,5 +472,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="crdroid13-${{ steps.stock.outputs.date }}-ksun${KSUVER}-susfs${SUSVER}-${{ github.run_number }}"
+          set -euo pipefail
+          tag="crdroid13-${{ steps.stock.outputs.date }}-ksun${KSUVER}-susfs${SUSVER}-nomount-${{ github.run_number }}"
           gh release create "$tag" out/* --title "$tag" --notes-file out/info.txt
