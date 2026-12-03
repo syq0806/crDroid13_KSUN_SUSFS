@@ -7,11 +7,14 @@ on:
         description: crDroid kernel branch/commit
         default: 17.0
       ksun_ref:
-        description: KernelSU-Next ref (default = commit WildKernels fix patches target; 33388)
-        default: 4cb8ee68fb9e8efb1ca37501c08eb57ded6c3c62
+        description: KernelSU-Next ref (default = dev HEAD 33756, verified with SUSFS v2.4.0 + MR!28 fix)
+        default: c0f28980a3179a3b87f444c64058de733d8af705
       susfs_ref:
-        description: susfs4ksu commit/branch (default = rev matching Wild v2.3.0 fix patches)
-        default: 2ad297356931ba06b4edc0860f42fdd143b02ffd
+        description: susfs4ksu commit/branch (default = v2.4.0 branch HEAD)
+        default: 3bd8b4511c580bd4f956e301cc8841a7324202be
+      kp_ref:
+        description: WildKernels/kernel_patches ref (needs next/susfs_fix_patches/v2.4.0)
+        default: 70c394f16d82
       use_nomount:
         description: Build the NoMount VFS subsystem into the kernel
         type: boolean
@@ -197,19 +200,31 @@ jobs:
           set -euo pipefail
           source scripts/git_retry.sh
           clone_with_retry https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu -b gki-android13-5.15
-          git -C susfs4ksu checkout "${{ inputs.susfs_ref || '2ad297356931ba06b4edc0860f42fdd143b02ffd' }}"
-          # pinned: fix patches matching KSUN 33388 (4cb8ee68); newer commits target newer KSUN
+          git -C susfs4ksu checkout "${{ inputs.susfs_ref || '3bd8b4511c580bd4f956e301cc8841a7324202be' }}"
           clone_with_retry https://github.com/WildKernels/kernel_patches.git kernel_patches
-          git -C kernel_patches checkout 44b23a7601
+          git -C kernel_patches checkout "${{ inputs.kp_ref || '70c394f16d82' }}"
           echo "SUSFS_SHA=$(git -C susfs4ksu rev-parse --short HEAD)" >> "$GITHUB_ENV"
 
       - name: Add KernelSU Next
         working-directory: kernel
         run: |
           set -euo pipefail
-          ref="${{ inputs.ksun_ref || '4cb8ee68fb9e8efb1ca37501c08eb57ded6c3c62' }}"
-          curl -fsSL https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh -o /tmp/ksun-setup.sh
-          if [ -z "$ref" ]; then bash /tmp/ksun-setup.sh; else bash /tmp/ksun-setup.sh "$ref"; fi
+          ref="${{ inputs.ksun_ref || 'c0f28980a3179a3b87f444c64058de733d8af705' }}"
+          # KSUN dropped the "next" branch (default is now "dev"). Fetch setup.sh
+          # from the pinned ref, fall back to dev, validate the payload. Borrowed
+          # from Bouteillepleine/OnePlus-KsuNext_NMS build action.
+          setup_ref="$ref"
+          if ! curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+               "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${setup_ref}/kernel/setup.sh" \
+               -o /tmp/ksun-setup.sh; then
+            echo "::warning::setup.sh missing at $setup_ref, falling back to dev"
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+               "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" \
+               -o /tmp/ksun-setup.sh
+          fi
+          [ "$(stat -c%s /tmp/ksun-setup.sh)" -ge 512 ] || { echo "::error::setup.sh payload too small"; exit 1; }
+          head -n1 /tmp/ksun-setup.sh | grep -q '^#!' || { echo "::error::setup.sh missing shebang"; exit 1; }
+
           cd KernelSU-Next
           git fetch --unshallow 2>/dev/null || true
           count=$(git rev-list --count HEAD)
@@ -219,6 +234,59 @@ jobs:
           echo "KSUVER=$ver" >> "$GITHUB_ENV"
           echo "KSUN_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           echo "KernelSU Next version $ver"
+
+      - name: Fetch matching KernelSU Next manager APKs (same commit)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          KSUN_FULL_SHA=$(git -C kernel/KernelSU-Next rev-parse HEAD)
+          ref="${{ inputs.ksun_ref || 'c0f28980a3179a3b87f444c64058de733d8af705' }}"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          mkdir -p "$work/plain" "$work/spoofed" out/manager
+
+          run_id=$(gh api --method GET \
+            "repos/KernelSU-Next/KernelSU-Next/actions/workflows/build-manager-ci.yml/runs" \
+            -f per_page=100 -f head_sha="$KSUN_FULL_SHA" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success")][0].id // empty')
+          [ -n "$run_id" ] || { echo "::error::no successful Manager CI run for $KSUN_FULL_SHA"; exit 1; }
+          echo "Manager CI run: $run_id (KSUN $KSUN_FULL_SHA)"
+
+          download_pair() {
+            local base="$1"
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+              "$base/manager.zip" -o "$work/manager.zip"
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+              "$base/manager-spoofed.zip" -o "$work/manager-spoofed.zip"
+            rm -rf "$work/plain" "$work/spoofed"
+            mkdir -p "$work/plain" "$work/spoofed"
+            unzip -oqq "$work/manager.zip" -d "$work/plain"
+            unzip -oqq "$work/manager-spoofed.zip" -d "$work/spoofed"
+          }
+
+          if ! download_pair "https://nightly.link/KernelSU-Next/KernelSU-Next/actions/runs/$run_id"; then
+            echo "::warning::run-scoped nightly.link failed; trying ref-scoped nightly.link"
+            if ! download_pair "https://nightly.link/KernelSU-Next/KernelSU-Next/workflows/build-manager-ci/$ref"; then
+              echo "::error::could not download manager artifacts for KSUN $KSUN_FULL_SHA"
+              exit 1
+            fi
+          fi
+
+          plain=$(find "$work/plain" -type f -name '*.apk' -print -quit)
+          spoofed=$(find "$work/spoofed" -type f -name '*.apk' -print -quit)
+          [ -n "$plain" ] && [ -n "$spoofed" ] || { echo "::error::manager APK pair not found"; exit 1; }
+
+          for apk in "$plain" "$spoofed"; do
+            base=$(basename "$apk")
+            build=$(printf '%s' "$base" | sed -nE 's/.*_([0-9]+)-release\.apk$/\1/p')
+            sha=$(printf '%s' "$base" | sed -nE 's/.*-g([0-9a-f]+)[-_].*/\1/p')
+            [ "$build" = "$KSUVER" ] || { echo "::error::$base build $build != driver $KSUVER"; exit 1; }
+            [ -n "$sha" ] && [[ "$KSUN_FULL_SHA" == "$sha"* ]] || { echo "::error::$base commit $sha != $KSUN_FULL_SHA"; exit 1; }
+          done
+
+          cp "$plain" "$spoofed" out/manager/
+          ls -lh out/manager/
 
       - name: Apply SUSFS
         working-directory: kernel
@@ -235,6 +303,7 @@ jobs:
           pushd KernelSU-Next
           patch -p1 --forward < "$SUSFS/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
           fixdir="$KP/next/susfs_fix_patches/$v"
+          [ -d "$fixdir" ] || { echo "::error::no WildKernels fix set for SUSFS $v (kp_ref=${{ inputs.kp_ref || '70c394f16d82' }})"; exit 1; }
           case "$v" in
             v1.5.9|v1.5.10|v1.5.11|v1.5.12)
               while IFS= read -r rej; do
@@ -270,12 +339,36 @@ jobs:
           find . -name '*.orig' -delete
           popd
 
-          # OPlus trees carry extra vendor-hook includes inside SUSFS hunk context.
-          sed -i '\|^#include <trace/hooks/blk.h>$|d' fs/namespace.c
-          sed -i '\|^#include <trace/hooks/mm.h>$|d' fs/proc/task_mmu.c
-          patch -p1 --forward < "$SUSFS/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch"
-          sed -i '0,\|^#include "internal.h"$|s||#include "internal.h"\n#include <trace/hooks/blk.h>|' fs/namespace.c
-          sed -i '0,\|^#include <linux/pkeys.h>$|s||#include <linux/pkeys.h>\n#include <trace/hooks/mm.h>|' fs/proc/task_mmu.c
+          # v2.3.x patches were generated against trees without the OPlus
+          # vendor-hook includes; v2.4.x carries them in hunk context. Strip
+          # and restore only for legacy patches, otherwise hunk #1 fails.
+          PATCH="$SUSFS/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch"
+          if grep -q '^ #include <trace/hooks/blk.h>$' "$PATCH"; then
+            STRIP=0
+            echo "SUSFS patch carries vendor-hook context: keeping includes"
+          else
+            STRIP=1
+            sed -i '\|^#include <trace/hooks/blk.h>$|d' fs/namespace.c
+            sed -i '\|^#include <trace/hooks/mm.h>$|d' fs/proc/task_mmu.c
+            echo "Legacy SUSFS patch: stripping vendor-hook includes"
+          fi
+          patch -p1 --forward < "$PATCH"
+
+          # SUSFS v2.4.0 SUS_TYPE_HLIST collision fix (simonpunk/susfs4ksu MR !28,
+          # KSUN issue #1735): the hash lookup matched on bucket only and never
+          # compared type_value, so normal domains sharing a bucket with "ksu" were
+          # misclassified as sus types -> selinux_android_setcontext EINVAL -> zygote abort.
+          # Detect by source signature so an upstream-fixed ref is left untouched.
+          if grep -q "struct st_susfs_sus_type_hlist" fs/susfs.c && ! grep -q "entry->type_value == type_value" fs/susfs.c; then
+            echo "Applying SUSFS MR!28 type_value hash-collision fix"
+            patch -p1 --forward --no-backup-if-mismatch < "$GITHUB_WORKSPACE/patches/susfs-v2.4.0-mr28-type_value.patch"
+          fi
+
+          if [ "$STRIP" -eq 1 ]; then
+            sed -i '0,\|^#include "internal.h"$|s||#include "internal.h"\n#include <trace/hooks/blk.h>|' fs/namespace.c
+            sed -i '0,\|^#include <linux/pkeys.h>$|s||#include <linux/pkeys.h>\n#include <trace/hooks/mm.h>|' fs/proc/task_mmu.c
+          fi
+
           if grep -q 'VMA_PAD_START(' fs/proc/task_mmu.c && ! grep -qE '#include <linux/pgsize_migration(_inline)?\.h>|define VMA_PAD_START' fs/proc/task_mmu.c; then
             sed -i '\|#include "internal.h"|a\\n#ifndef VMA_PAD_START\n#define VMA_PAD_START(vma) ((vma)->vm_end)\n#endif' fs/proc/task_mmu.c
           fi
@@ -439,6 +532,9 @@ jobs:
           (cd ak3 && zip -r9 "../out/$name" .)
           echo "ZIP_NAME=$name" >> "$GITHUB_ENV"
           cat > out/info.txt <<EOF
+          KSUN ref: ${{ inputs.ksun_ref || 'c0f28980a3179a3b87f444c64058de733d8af705' }}
+          SUSFS ref: ${{ inputs.susfs_ref || '3bd8b4511c580bd4f956e301cc8841a7324202be' }}
+          WildKernels ref: ${{ inputs.kp_ref || '70c394f16d82' }}
           device: OnePlus 11 (salami)
           crdroid stock boot.img date: ${{ steps.stock.outputs.date }}
           crdroid version: 13.1 (Android 17)
@@ -449,6 +545,9 @@ jobs:
           NoMount kernel subsystem: $USE_NOMOUNT ($NOMOUNT_SHA)
           NoMount userspace module: $NOMOUNT_MODULE_TAG
           LKM manager: KernelSU-Next $LKM_TAG
+          Matching KernelSU Next manager APKs (same KSUN commit, install ONE):
+            manager/*-release.apk (plain package)
+            manager/*-spoofed_*-release.apk (randomised package)
 
           Two independent options. Flash ONE of them, not both:
           A) boot.img / AK3 zip: KernelSU Next + SUSFS built into the kernel. Keep stock init_boot.
@@ -474,4 +573,8 @@ jobs:
         run: |
           set -euo pipefail
           tag="crdroid13-${{ steps.stock.outputs.date }}-ksun${KSUVER}-susfs${SUSVER}-nomount-${{ github.run_number }}"
-          gh release create "$tag" out/* --title "$tag" --notes-file out/info.txt
+          assets=()
+          for f in out/* out/manager/*.apk; do
+            [ -f "$f" ] && assets+=("$f")
+          done
+          gh release create "$tag" "${assets[@]}" --title "$tag" --notes-file out/info.txt
