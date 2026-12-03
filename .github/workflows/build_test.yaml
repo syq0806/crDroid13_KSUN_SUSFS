@@ -49,6 +49,7 @@ env:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   check:
@@ -220,6 +221,59 @@ jobs:
           echo "KSUVER=$ver" >> "$GITHUB_ENV"
           echo "KSUN_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           echo "KernelSU Next version $ver"
+
+      - name: Fetch matching KernelSU Next manager APKs (same commit)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          KSUN_FULL_SHA=$(git -C kernel/KernelSU-Next rev-parse HEAD)
+          ref="${{ inputs.ksun_ref || 'c0f28980a3179a3b87f444c64058de733d8af705' }}"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          mkdir -p "$work/plain" "$work/spoofed" out/manager
+
+          run_id=$(gh api --method GET \
+            "repos/KernelSU-Next/KernelSU-Next/actions/workflows/build-manager-ci.yml/runs" \
+            -f per_page=100 -f head_sha="$KSUN_FULL_SHA" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success")][0].id // empty')
+          [ -n "$run_id" ] || { echo "::error::no successful Manager CI run for $KSUN_FULL_SHA"; exit 1; }
+          echo "Manager CI run: $run_id (KSUN $KSUN_FULL_SHA)"
+
+          download_pair() {
+            local base="$1"
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+              "$base/manager.zip" -o "$work/manager.zip"
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+              "$base/manager-spoofed.zip" -o "$work/manager-spoofed.zip"
+            rm -rf "$work/plain" "$work/spoofed"
+            mkdir -p "$work/plain" "$work/spoofed"
+            unzip -oqq "$work/manager.zip" -d "$work/plain"
+            unzip -oqq "$work/manager-spoofed.zip" -d "$work/spoofed"
+          }
+
+          if ! download_pair "https://nightly.link/KernelSU-Next/KernelSU-Next/actions/runs/$run_id"; then
+            echo "::warning::run-scoped nightly.link failed; trying ref-scoped nightly.link"
+            if ! download_pair "https://nightly.link/KernelSU-Next/KernelSU-Next/workflows/build-manager-ci/$ref"; then
+              echo "::error::could not download manager artifacts for KSUN $KSUN_FULL_SHA"
+              exit 1
+            fi
+          fi
+
+          plain=$(find "$work/plain" -type f -name '*.apk' -print -quit)
+          spoofed=$(find "$work/spoofed" -type f -name '*.apk' -print -quit)
+          [ -n "$plain" ] && [ -n "$spoofed" ] || { echo "::error::manager APK pair not found"; exit 1; }
+
+          for apk in "$plain" "$spoofed"; do
+            base=$(basename "$apk")
+            build=$(printf '%s' "$base" | sed -nE 's/.*_([0-9]+)-release\.apk$/\1/p')
+            sha=$(printf '%s' "$base" | sed -nE 's/.*-g([0-9a-f]+)[-_].*/\1/p')
+            [ "$build" = "$KSUVER" ] || { echo "::error::$base build $build != driver $KSUVER"; exit 1; }
+            [ -n "$sha" ] && [[ "$KSUN_FULL_SHA" == "$sha"* ]] || { echo "::error::$base commit $sha != $KSUN_FULL_SHA"; exit 1; }
+          done
+
+          cp "$plain" "$spoofed" out/manager/
+          ls -lh out/manager/
 
       - name: Apply SUSFS
         working-directory: kernel
@@ -467,6 +521,9 @@ jobs:
           NoMount kernel subsystem: $USE_NOMOUNT ($NOMOUNT_SHA)
           NoMount userspace module: $NOMOUNT_MODULE_TAG
           LKM manager: KernelSU-Next $LKM_TAG
+          Matching KernelSU Next manager APKs (same KSUN commit, install ONE):
+            manager/*-release.apk (plain package)
+            manager/*-spoofed_*-release.apk (randomised package)
 
           Two independent options. Flash ONE of them, not both:
           A) boot.img / AK3 zip: KernelSU Next + SUSFS built into the kernel. Keep stock init_boot.
