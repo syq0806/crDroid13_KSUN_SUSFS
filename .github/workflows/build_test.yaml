@@ -340,6 +340,17 @@ jobs:
             echo "Legacy SUSFS patch: stripping vendor-hook includes"
           fi
           patch -p1 --forward < "$PATCH"
+
+          # SUSFS v2.4.0 SUS_TYPE_HLIST collision fix (simonpunk/susfs4ksu MR !28,
+          # KSUN issue #1735): the hash lookup matched on bucket only and never
+          # compared type_value, so normal domains sharing a bucket with "ksu" were
+          # misclassified as sus types -> selinux_android_setcontext EINVAL -> zygote abort.
+          # Detect by source signature so an upstream-fixed ref is left untouched.
+          if grep -q "struct st_susfs_sus_type_hlist" fs/susfs.c && ! grep -q "entry->type_value == type_value" fs/susfs.c; then
+            echo "Applying SUSFS MR!28 type_value hash-collision fix"
+            patch -p1 --forward --no-backup-if-mismatch < "$GITHUB_WORKSPACE/patches/susfs-v2.4.0-mr28-type_value.patch"
+          fi
+
           if [ "$STRIP" -eq 1 ]; then
             sed -i '0,\|^#include "internal.h"$|s||#include "internal.h"\n#include <trace/hooks/blk.h>|' fs/namespace.c
             sed -i '0,\|^#include <linux/pkeys.h>$|s||#include <linux/pkeys.h>\n#include <trace/hooks/mm.h>|' fs/proc/task_mmu.c
