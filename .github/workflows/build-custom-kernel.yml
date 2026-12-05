@@ -1,0 +1,509 @@
+name: Build custom-ROM kernel (KSUN + SUSFS + NoMount)
+
+# 与 build.yml（官方 crDroid 发布版）的区别：
+#   1. boot.img 来源：build.yml 从 SourceForge 拉 ${date}-boot.img；本 flow 由 boot_url 传入，
+#      用于自建 ROM（自编译 crDroid 13.1）的 boot.img，默认取本仓库 boot-stock release 资产。
+#   2. 内核源码钉死 commit（不用 17.0 分支 HEAD），避免源码漂移导致行为差异。
+#   3. kernel release 从传入的 boot.img 里读出，再用该字符串强制生成 LOCALVERSION，
+#      保证与自建 ROM 里 vendor_dlkm 模块的 vermagic 完全一致。
+#   4. 不依赖 OTA JSON / 日期匹配 / LKM init_boot 分支。
+#   其余 KSUN / SUSFS / WildKernels fix / NoMount / AK3 逻辑与 build.yml 保持一致。
+
+on:
+  workflow_dispatch:
+    inputs:
+      boot_url:
+        description: 自建 ROM 的 boot.img 地址（.img / .img.gz / .img.xz）
+        required: true
+        default: https://github.com/syq0806/crDroid13_KSUN_SUSFS/releases/download/boot-stock/boot.img.gz
+      kernel_ref:
+        description: 内核源码 commit（必须与自建 ROM 编译时一致）
+        default: 68fc396ad5e5367bef36cf4b809cec01d633a366
+      kernel_release:
+        description: 期望的内核 release（留空=自动从 boot.img 读取）
+        default: ''
+      ksun_ref:
+        description: KernelSU-Next ref
+        default: c0f28980a3179a3b87f444c64058de733d8af705
+      susfs_ref:
+        description: susfs4ksu commit（v2.4.0 分支）
+        default: 3bd8b4511c580bd4f956e301cc8841a7324202be
+      kp_ref:
+        description: WildKernels/kernel_patches ref（需含 next/susfs_fix_patches/v2.4.0）
+        default: 70c394f16d82
+      use_nomount:
+        description: 内置 NoMount VFS 子系统
+        type: boolean
+        default: true
+      nomount_ref:
+        description: NoMount 内核源码 commit
+        default: 0824fe86a1c105cdf4a120b9263e00ef619a14a1
+      nomount_module_tag:
+        description: NoMount 用户态模块 release tag
+        default: v2.3.1
+      release:
+        description: 发布 GitHub Release
+        type: boolean
+        default: true
+
+env:
+  KERNEL_REPO: https://github.com/crdroidandroid/android_kernel_oneplus_sm8550
+  MODULES_REPO: https://github.com/crdroidandroid/android_kernel_oneplus_sm8550-modules
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2022/clang-r450784e.tar.gz
+  DEFCONFIGS: gki_defconfig vendor/kalama_GKI.config vendor/oplus/kalama_GKI.config vendor/debugfs.config
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      USE_NOMOUNT: ${{ inputs.use_nomount }}
+      NOMOUNT_REF: ${{ inputs.nomount_ref }}
+      NOMOUNT_MODULE_TAG: ${{ inputs.nomount_module_tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install host deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev dwarves cpio lz4 zip unzip ccache jq python3 rsync
+
+      - name: Fetch custom boot.img
+        id: stock
+        run: |
+          set -euo pipefail
+          url="${{ inputs.boot_url }}"
+          echo "downloading: $url"
+          mkdir -p stock && cd stock
+          ok=0
+          for attempt in 1 2 3; do
+            echo "attempt $attempt"
+            case "$url" in
+              *.gz)
+                if curl -fsSL --connect-timeout 20 --max-time 1800 --retry 2 --retry-delay 5 --retry-all-errors "$url" \
+                     | gzip -dc > boot.img; then ok=1; fi ;;
+              *.xz)
+                if curl -fsSL --connect-timeout 20 --max-time 1800 --retry 2 --retry-delay 5 --retry-all-errors "$url" \
+                     | xz -dc > boot.img; then ok=1; fi ;;
+              *)
+                if curl -fsSL --connect-timeout 20 --max-time 1800 --retry 2 --retry-delay 5 --retry-all-errors "$url" \
+                     -o boot.img; then ok=1; fi ;;
+            esac
+            [ "$ok" -eq 1 ] && break
+            sleep 5
+          done
+          [ "$ok" -eq 1 ] || { echo "::error::cannot download boot.img from $url"; exit 1; }
+          magic=$(head -c8 boot.img | xxd -p)
+          [ "$magic" = "414e44524f494421" ] || { echo "::error::bad boot.img magic: $magic"; exit 1; }
+          ls -lh boot.img
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch magiskboot
+        run: |
+          tag=$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest \
+                 -H "Authorization: Bearer ${{ github.token }}" | jq -r .tag_name)
+          curl -fsSL "https://github.com/topjohnwu/Magisk/releases/download/$tag/Magisk-$tag.apk" -o magisk.apk
+          unzip -o -j magisk.apk lib/x86_64/libmagiskboot.so -d tools
+          mv tools/libmagiskboot.so tools/magiskboot && chmod +x tools/magiskboot
+          echo "$PWD/tools" >> "$GITHUB_PATH"
+
+      - name: Read custom kernel release
+        id: rel
+        run: |
+          set -euo pipefail
+          mkdir -p stock/unpack && cd stock/unpack
+          magiskboot unpack ../boot.img
+          ls -la
+          [ -s kernel ] || { echo "::error::no kernel in boot.img"; exit 1; }
+          banner=$(strings kernel | grep -m1 -E '^Linux version [0-9]+\.[0-9]+')
+          echo "$banner"
+          rel=$(echo "$banner" | awk '{print $3}')
+          [ -n "$rel" ] && [ "$rel" != "%s" ] || { echo "::error::could not read kernel release"; exit 1; }
+          want="${{ inputs.kernel_release }}"
+          if [ -n "$want" ] && [ "$want" != "$rel" ]; then
+            echo "::error::release mismatch: boot.img=$rel input=$want (wrong boot.img?)"
+            exit 1
+          fi
+          echo "target release = $rel"
+          echo "release=$rel" >> "$GITHUB_OUTPUT"
+
+      - name: Clone kernel at pinned commit
+        run: |
+          set -euo pipefail
+          ref="${{ inputs.kernel_ref }}"
+          mkdir -p kernel && cd kernel
+          git init -q
+          git remote add origin "$KERNEL_REPO"
+          n=0
+          until git fetch --depth 1 origin "$ref"; do
+            n=$((n+1)); [ "$n" -ge 4 ] && break; echo "fetch retry $n"; sleep 10
+          done
+          if git rev-parse -q --verify FETCH_HEAD >/dev/null; then
+            git checkout -q FETCH_HEAD
+          else
+            echo "::warning::shallow fetch of $ref failed, falling back to branch clone"
+            git fetch --depth 200 origin 17.0
+            git checkout -q "$ref"
+          fi
+          git log -1 --format='%H %s'
+          echo "KERNEL_SHA=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+          cd ..
+          # crDroid 内核树把 kernel/oplus_cpu/thermal 软链到 ../../../sm8550-modules
+          source scripts/git_retry.sh
+          clone_with_retry "$MODULES_REPO" sm8550-modules --depth 1 -b 17.0
+          test -e kernel/kernel/oplus_cpu/thermal/Kconfig || { echo "::error::thermal symlink unresolved"; exit 1; }
+
+      - name: Fetch clang r450784e
+        run: |
+          mkdir -p clang && curl -fsSL "$CLANG_URL" | tar -xz -C clang
+          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
+          clang/bin/clang --version
+
+      - name: Fetch SUSFS and Wild kernel_patches
+        run: |
+          set -euo pipefail
+          source scripts/git_retry.sh
+          clone_with_retry https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu -b gki-android13-5.15
+          git -C susfs4ksu checkout "${{ inputs.susfs_ref }}"
+          clone_with_retry https://github.com/WildKernels/kernel_patches.git kernel_patches
+          git -C kernel_patches checkout "${{ inputs.kp_ref }}"
+          echo "SUSFS_SHA=$(git -C susfs4ksu rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Add KernelSU Next
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          ref="${{ inputs.ksun_ref }}"
+          setup_ref="$ref"
+          if ! curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+               "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${setup_ref}/kernel/setup.sh" \
+               -o /tmp/ksun-setup.sh; then
+            echo "::warning::setup.sh missing at $setup_ref, falling back to dev"
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+               "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" \
+               -o /tmp/ksun-setup.sh
+          fi
+          [ "$(stat -c%s /tmp/ksun-setup.sh)" -ge 512 ] || { echo "::error::setup.sh payload too small"; exit 1; }
+          head -n1 /tmp/ksun-setup.sh | grep -q '^#!' || { echo "::error::setup.sh missing shebang"; exit 1; }
+
+          # setup.sh 必须在内核源码根目录执行（GKI_ROOT=$(pwd)），参数为 commit/tag。
+          # build.yml 漏掉了这一句，导致 KernelSU-Next 从未被检出、drivers/kernelsu 软链缺失。
+          sh /tmp/ksun-setup.sh "$ref"
+          [ -d KernelSU-Next ] || { echo "::error::KernelSU-Next not cloned"; exit 1; }
+          [ -L drivers/kernelsu ] || { echo "::error::drivers/kernelsu symlink missing"; exit 1; }
+
+          cd KernelSU-Next
+          git fetch --unshallow 2>/dev/null || true
+          count=$(git rev-list --count HEAD)
+          if [ "$count" -lt 2684 ]; then base=10200; else base=30000; fi
+          ver=$((count + base))
+          sed -i "s/DKSU_VERSION=11998/DKSU_VERSION=${ver}/" kernel/Makefile || true
+          echo "KSUVER=$ver" >> "$GITHUB_ENV"
+          echo "KSUN_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "KernelSU Next version $ver"
+
+      - name: Fetch matching KernelSU Next manager APKs (best effort)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          KSUN_FULL_SHA=$(git -C kernel/KernelSU-Next rev-parse HEAD)
+          ref="${{ inputs.ksun_ref }}"
+          work=$(mktemp -d)
+          mkdir -p "$work/plain" "$work/spoofed" out/manager
+          run_id=$(gh api --method GET \
+            "repos/KernelSU-Next/KernelSU-Next/actions/workflows/build-manager-ci.yml/runs" \
+            -f per_page=100 -f head_sha="$KSUN_FULL_SHA" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success")][0].id // empty')
+          [ -n "$run_id" ] || { echo "::warning::no Manager CI run for $KSUN_FULL_SHA, skipping"; exit 0; }
+          echo "Manager CI run: $run_id (KSUN $KSUN_FULL_SHA)"
+          download_pair() {
+            local base="$1"
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$base/manager.zip" -o "$work/manager.zip"
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$base/manager-spoofed.zip" -o "$work/manager-spoofed.zip"
+            rm -rf "$work/plain" "$work/spoofed"; mkdir -p "$work/plain" "$work/spoofed"
+            unzip -oqq "$work/manager.zip" -d "$work/plain"
+            unzip -oqq "$work/manager-spoofed.zip" -d "$work/spoofed"
+          }
+          if ! download_pair "https://nightly.link/KernelSU-Next/KernelSU-Next/actions/runs/$run_id"; then
+            echo "::warning::run-scoped nightly.link failed; trying ref-scoped"
+            download_pair "https://nightly.link/KernelSU-Next/KernelSU-Next/workflows/build-manager-ci/$ref" || exit 0
+          fi
+          plain=$(find "$work/plain" -type f -name '*.apk' -print -quit)
+          spoofed=$(find "$work/spoofed" -type f -name '*.apk' -print -quit)
+          [ -n "$plain" ] && [ -n "$spoofed" ] || { echo "::warning::APK pair not found"; exit 0; }
+          cp "$plain" "$spoofed" out/manager/
+          ls -lh out/manager/
+
+      - name: Apply SUSFS
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          SUSFS=$GITHUB_WORKSPACE/susfs4ksu
+          KP=$GITHUB_WORKSPACE/kernel_patches
+          cp "$SUSFS/kernel_patches/fs/"* fs/
+          cp "$SUSFS/kernel_patches/include/linux/"* include/linux/
+          v=$(grep '#define SUSFS_VERSION' include/linux/susfs.h | awk -F'"' '{print $2}')
+          echo "SUSVER=$v" >> "$GITHUB_ENV"
+          echo "SUSFS $v"
+
+          pushd KernelSU-Next
+          patch -p1 --forward < "$SUSFS/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
+          fixdir="$KP/next/susfs_fix_patches/$v"
+          [ -d "$fixdir" ] || { echo "::error::no WildKernels fix set for SUSFS $v"; exit 1; }
+          case "$v" in
+            v1.5.9|v1.5.10|v1.5.11|v1.5.12)
+              while IFS= read -r rej; do
+                [ -n "$rej" ] || continue
+                f=$(basename "$rej" .rej)
+                patch -p1 --forward --no-backup-if-mismatch < "$fixdir/fix_$f.c.patch"
+                rm -f "$rej"
+              done < <(find ./kernel -maxdepth 2 -name '*.rej' -print)
+              patch -p1 --forward --no-backup-if-mismatch < "$fixdir/fix_kernel_compat.c.patch" ;;
+            v2.*)
+              while IFS= read -r rej; do
+                [ -n "$rej" ] || continue
+                f=$(basename "$rej" .rej)
+                patch -p1 --forward --no-backup-if-mismatch < "$fixdir/fix_$f.patch"
+                rm -f "$rej"
+              done < <(find ./kernel -maxdepth 2 -name '*.rej' -print)
+              patch -p1 --forward --no-backup-if-mismatch < "$fixdir/overwrite_hook_mode.patch"
+              patch -p1 --forward --no-backup-if-mismatch < "$fixdir/ksu_toolkit.patch"
+              if [ "$v" = v2.0.0 ] || [ "$v" = v2.1.0 ]; then
+                [ "$KSUVER" -le 33095 ] && patch -p1 --forward --no-backup-if-mismatch < "$fixdir/multi_manager.patch"
+                if [ "$KSUVER" -ge 33068 ] && [ "$KSUVER" -lt 33070 ]; then
+                  patch -p1 --forward --no-backup-if-mismatch < "$fixdir/multi_sepolicy_fix.patch"; fi
+              fi ;;
+            *) echo "::error::Unsupported SUSFS version $v"; exit 1 ;;
+          esac
+          remaining_rej=$(find . -name '*.rej' -print)
+          if [ -n "$remaining_rej" ]; then
+            echo "::error::Unresolved SUSFS KernelSU patch rejects:"
+            printf '%s\n' "$remaining_rej"
+            find . -name '*.rej' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
+            exit 1
+          fi
+          find . -name '*.orig' -delete
+          popd
+
+          # v2.3.x 补丁针对不含 OPlus vendor-hook 的树生成；v2.4.x 已带该上下文，剥掉反而失败。
+          PATCH="$SUSFS/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch"
+          if grep -q '^ #include <trace/hooks/blk.h>$' "$PATCH"; then
+            STRIP=0
+            echo "SUSFS patch carries vendor-hook context: keeping includes"
+          else
+            STRIP=1
+            sed -i '\|^#include <trace/hooks/blk.h>$|d' fs/namespace.c
+            sed -i '\|^#include <trace/hooks/mm.h>$|d' fs/proc/task_mmu.c
+            echo "Legacy SUSFS patch: stripping vendor-hook includes"
+          fi
+          patch -p1 --forward < "$PATCH"
+
+          # SUSFS v2.4.0 SUS_TYPE_HLIST 哈希碰撞修复（susfs4ksu MR!28, KSUN #1735）
+          if grep -q "struct st_susfs_sus_type_hlist" fs/susfs.c && ! grep -q "entry->type_value == type_value" fs/susfs.c; then
+            echo "Applying SUSFS MR!28 type_value hash-collision fix"
+            patch -p1 --forward --no-backup-if-mismatch < "$GITHUB_WORKSPACE/patches/susfs-v2.4.0-mr28-type_value.patch"
+          fi
+
+          if [ "$STRIP" -eq 1 ]; then
+            sed -i '0,\|^#include "internal.h"$|s||#include "internal.h"\n#include <trace/hooks/blk.h>|' fs/namespace.c
+            sed -i '0,\|^#include <linux/pkeys.h>$|s||#include <linux/pkeys.h>\n#include <trace/hooks/mm.h>|' fs/proc/task_mmu.c
+          fi
+
+          if grep -q 'VMA_PAD_START(' fs/proc/task_mmu.c && ! grep -qE '#include <linux/pgsize_migration(_inline)?\.h>|define VMA_PAD_START' fs/proc/task_mmu.c; then
+            sed -i '\|#include "internal.h"|a\\n#ifndef VMA_PAD_START\n#define VMA_PAD_START(vma) ((vma)->vm_end)\n#endif' fs/proc/task_mmu.c
+          fi
+          if [ -n "$(find . -name '*.rej')" ]; then find . -name '*.rej' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \; ; exit 1; fi
+
+          if [ "$(printf '%s\n' "${v#v}" 1.5.12 | sort -V | head -n1)" = "${v#v}" ]; then
+            patch -p1 --forward --no-backup-if-mismatch < "$KP/next/scope_min_manual_hooks_v1.4.patch"; fi
+          patch -p1 -F 3 --forward --no-backup-if-mismatch < "$KP/gki_ptrace.patch"
+
+      - name: Add NoMount (built-in VFS subsystem)
+        if: env.USE_NOMOUNT == 'true'
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          source ../scripts/git_retry.sh
+          clone_with_retry https://github.com/maxsteeel/nomount.git NoMount --no-checkout --filter=blob:none
+          git -C NoMount checkout --detach "$NOMOUNT_REF"
+          actual=$(git -C NoMount rev-parse HEAD)
+          expected=$(git -C NoMount rev-parse "$NOMOUNT_REF^{commit}")
+          [ "$actual" = "$expected" ] || { echo "::error::NoMount commit mismatch: $actual != $expected"; exit 1; }
+
+          bash NoMount/kernel/setup.sh "$actual"
+          [ -L fs/nomount ] || { echo "::error::NoMount integration failed: fs/nomount symlink missing"; exit 1; }
+          grep -qF 'obj-$(CONFIG_NOMOUNT) += nomount/' fs/Makefile
+          grep -qF 'source "fs/nomount/Kconfig"' fs/Kconfig
+          echo "NOMOUNT_SHA=$actual" >> "$GITHUB_ENV"
+          echo "NoMount built-in source: $actual"
+
+      - name: Kernel config fragments
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          cat >> arch/arm64/configs/gki_defconfig <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_KPROBES_HOOK=n
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SUS_OVERLAYFS=n
+          CONFIG_KSU_SUSFS_TRY_UMOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_SUS_SU=n
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          # 本地是 FULL LTO（峰值 13G），runner 16G 必须降到 ThinLTO；不影响 vermagic
+          CONFIG_LTO_CLANG_FULL=n
+          CONFIG_LTO_CLANG_THIN=y
+          # release 字符串完全由 scripts/setlocalversion 决定
+          CONFIG_LOCALVERSION=""
+          CONFIG_LOCALVERSION_AUTO=n
+          EOF
+          if [ "$USE_NOMOUNT" = "true" ]; then
+            echo 'CONFIG_NOMOUNT=y' >> arch/arm64/configs/gki_defconfig
+          else
+            echo "NOMOUNT_SHA=disabled" >> "$GITHUB_ENV"
+          fi
+          rm -f android/abi_gki_protected_exports_* || true
+
+          # 钉死版本号：自建 ROM 的内核 release 形如 5.15.223-g68fc396ad5e5-dirty，
+          # 其中 -dirty 来自本地未提交改动，云端干净树无法自然复现，必须强制生成。
+          rel="${{ steps.rel.outputs.release }}"
+          base=$(make -s kernelversion)
+          suffix="${rel#$base}"
+          echo "target=$rel base=$base suffix=$suffix"
+          [ -n "$suffix" ] || { echo "::error::empty LOCALVERSION suffix"; exit 1; }
+          printf '#!/bin/sh\necho "%s"\n' "$suffix" > scripts/setlocalversion
+          chmod +x scripts/setlocalversion
+
+      - name: Build
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          M="make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang TARGET_BOARD_PLATFORM=kalama -j$(nproc)"
+          $M $DEFCONFIGS
+          grep -E '^CONFIG_(KSU|KSU_SUSFS|NOMOUNT|LTO_CLANG_THIN|LTO_CLANG_FULL)=' out/.config || true
+          grep -q '^CONFIG_LTO_CLANG_THIN=y' out/.config || { echo "::error::ThinLTO not enabled"; exit 1; }
+          if [ "$USE_NOMOUNT" = "true" ]; then
+            grep -q '^CONFIG_NOMOUNT=y' out/.config || { echo "::error::NoMount not enabled"; exit 1; }
+          fi
+          $M Image
+          strings out/arch/arm64/boot/Image | grep -m1 -E '^Linux version [0-9]+\.[0-9]+'
+          ours=$(cat out/include/config/kernel.release)
+          echo "built=$ours target=${{ steps.rel.outputs.release }}"
+          [ "$ours" = "${{ steps.rel.outputs.release }}" ] || {
+            echo "::error::kernel release mismatch; vendor_dlkm modules would fail to load"; exit 1; }
+
+      - name: Repack boot.img
+        run: |
+          set -euo pipefail
+          mkdir -p out work && cd work
+          cp ../stock/boot.img .
+          magiskboot unpack boot.img
+          cp ../kernel/out/arch/arm64/boot/Image kernel
+          magiskboot repack boot.img ../out/boot.img
+          cd ..
+          ls -la out
+          strings out/boot.img | grep -m1 -E '^Linux version [0-9]+\.[0-9]+'
+
+      - name: Fetch NoMount userspace metamodule
+        if: env.USE_NOMOUNT == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$NOMOUNT_MODULE_TAG" -R maxsteeel/nomount \
+            -p 'NoMount-*-release-*.zip' -D out
+          module=$(find out -maxdepth 1 -type f -name 'NoMount-*-release-*.zip' -print -quit)
+          [ -n "$module" ] || { echo "::error::NoMount module ZIP not found"; exit 1; }
+          unzip -l "$module" | grep -qE ' module\.prop$'
+          ls -lh "$module"
+
+      - name: AnyKernel3 zip
+        run: |
+          set -euo pipefail
+          source scripts/git_retry.sh
+          clone_with_retry https://github.com/osm0sis/AnyKernel3 ak3 --depth 1
+          rm -rf ak3/.git ak3/modules ak3/patch ak3/ramdisk ak3/README.md
+          kernel_string='salami custom crDroid 13.1 KSUN + SUSFS'
+          if [ "$USE_NOMOUNT" = "true" ]; then kernel_string="$kernel_string + NoMount"; fi
+          sed -i \
+            -e "s|^kernel.string=.*|kernel.string=$kernel_string|" \
+            -e 's/^do.devicecheck=.*/do.devicecheck=1/' \
+            -e 's/^device.name1=.*/device.name1=salami/' \
+            -e 's/^device.name2=.*/device.name2=OP591BL1/' \
+            -e 's/^device.name3=.*/device.name3=OP594DL1/' \
+            -e 's/^device.name4=.*/device.name4=/' -e 's/^device.name5=.*/device.name5=/' \
+            -e 's/^supported.versions=.*/supported.versions=/' \
+            -e 's|^BLOCK=.*|BLOCK=boot;|' -e 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=1;/' \
+            ak3/anykernel.sh
+          cp kernel/out/arch/arm64/boot/Image ak3/
+          nm_suffix=''
+          if [ "$USE_NOMOUNT" = "true" ]; then nm_suffix='_NOMOUNT'; fi
+          name="AK3_salami_custom_KSUN${KSUVER}_SUSFS${SUSVER}${nm_suffix}.zip"
+          (cd ak3 && zip -q -r9 "../out/$name" .)
+          echo "ZIP_NAME=$name" >> "$GITHUB_ENV"
+
+          cat > out/info.txt <<EOF
+          [自定义 ROM 内核] 非官方 crDroid 发布版
+          device: OnePlus 11 (salami)
+          kernel source commit: $KERNEL_SHA
+          kernel release: ${{ steps.rel.outputs.release }}
+          boot.img template: ${{ steps.stock.outputs.url }}
+          KSUN ref: ${{ inputs.ksun_ref }}
+          SUSFS ref: ${{ inputs.susfs_ref }}
+          WildKernels ref: ${{ inputs.kp_ref }}
+          KernelSU-Next: $KSUVER ($KSUN_SHA)
+          SUSFS: $SUSVER ($SUSFS_SHA)
+          NoMount kernel subsystem: $USE_NOMOUNT ($NOMOUNT_SHA)
+          NoMount userspace module: $NOMOUNT_MODULE_TAG
+
+          刷入（二选一，不要都刷）：
+            fastboot flash boot boot.img
+            或 recovery 刷 AK3 zip（效果相同）
+          保留 stock init_boot.img，不要刷。
+
+          kernel release 必须与手机 /proc/version 完全一致，否则 vendor_dlkm 模块加载失败。
+          刷前备份当前 boot.img（本次构建用的模板即可直接复用）：
+            fastboot flash boot stock-boot.img
+
+          manager/*.apk 为与内核同 commit 的 KernelSU Next 管理器（二选一安装，无此目录则自行下载对应版本）。
+          EOF
+          cat out/info.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: salami-custom-kernel-${{ github.run_number }}
+          path: out/
+
+      - name: Release
+        if: ${{ inputs.release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="custom-${{ github.run_number }}-ksun${KSUVER}-susfs${SUSVER}"
+          assets=(out/boot.img "out/$ZIP_NAME" out/info.txt)
+          for f in out/NoMount-*.zip out/manager/*.apk; do [ -f "$f" ] && assets+=("$f"); done
+          gh release create "$tag" "${assets[@]}" --title "$tag" --notes-file out/info.txt

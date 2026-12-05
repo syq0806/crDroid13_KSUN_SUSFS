@@ -80,6 +80,31 @@ fastboot flash init_boot 20261123-init_boot.img
 Fork 本仓库 → Actions → `Build crDroid 13.1 salami KSUN + SUSFS + NoMount kernel` → Run workflow。
 可指定 `crdroid_date` 强制构建某一期；`use_nomount` 默认开启，手动构建可关闭。`nomount_ref` 和 `nomount_module_tag` 分别固定内核源码与配套模块版本。产物在 Artifacts 和 Releases，Release 始终包含 NoMount 模块 ZIP。
 
+## 自建 ROM 专用：build-custom-kernel.yml
+
+`build.yml` 只适用于 crDroid **官方发布版**，因为它把 SourceForge 上的 `${date}-boot.img` 当作模板，并强制 release 等于该 boot.img 的版本字符串。自编译 ROM 的 boot.img 不在 SourceForge 上，所以新增了 `Build custom-ROM kernel (KSUN + SUSFS + NoMount)`（`.github/workflows/build-custom-kernel.yml`），差异只有三点：
+
+| 项目 | build.yml | build-custom-kernel.yml |
+|---|---|---|
+| boot.img 模板 | SourceForge `${date}-boot.img` | `boot_url` 输入（默认本仓库 `boot-stock` release 的 `boot.img.gz`） |
+| 内核源码 | 分支 `17.0` HEAD | `kernel_ref` 钉死 commit，避免漂移 |
+| kernel release | 取官方 boot.img banner | 取传入 boot.img 的 banner（自建版是 `5.15.223-g68fc396ad5e5-dirty`） |
+
+其余 KSUN / SUSFS / WildKernels fix / NoMount / AK3 / manager APK 逻辑与原 flow 一致，另外修掉了原 flow 里 `setup.sh` 从未被调用的问题（原 flow 只是把脚本下载下来就 `cd KernelSU-Next` 了）。
+
+用法：
+
+```bash
+# 1. 把自建 ROM 的 boot.img 压一下再传（约 96MB → 21MB）
+gzip -9 -c boot.img > boot.img.gz
+gh release create boot-stock boot.img.gz --prerelease -R syq0806/crDroid13_KSUN_SUSFS
+
+# 2. Actions → Build custom-ROM kernel → Run workflow
+#    boot_url 默认已指向上面这个资产；kernel_ref 用自建 ROM 编译时的内核 commit
+```
+
+关键约束：**`kernel_ref` 必须与自建 ROM 编译内核时用的是同一个 commit**。不同 commit 的源码会让模块符号/行为漂移，即使 release 字符串被强制对齐，也可能出现 vendor 模块加载异常。ROM 重新编译后如果内核没变，`boot-stock` 资产可以继续复用；内核变了就要重新上传并更新 `kernel_ref`。
+
 ## 免责声明
 
 非官方构建，与 LineageOS / crDroid / OnePlus 无关。需要已解锁 bootloader。
